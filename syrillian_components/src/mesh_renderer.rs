@@ -7,6 +7,8 @@ use syrillian_render::proxies::{MeshSceneProxy, SceneProxy};
 use syrillian_render::proxy_data_mut;
 use syrillian_render::rendering::CPUDrawCtx;
 
+use crate::Collider3D;
+
 #[repr(C)]
 #[derive(
     Debug,
@@ -109,6 +111,7 @@ impl MeshRenderer {
     pub fn set_mesh(&mut self, mesh: HMesh) {
         self.mesh = mesh;
         self.dirty_mesh = true;
+        self.sync_collider_shape();
     }
 
     pub fn set_materials(&mut self, materials: Vec<HMaterialInstance>) {
@@ -127,5 +130,18 @@ impl MeshRenderer {
 
     pub fn mesh(&self) -> HMesh {
         self.mesh
+    }
+
+    /// Pushes the new mesh to a sibling [`Collider3D`], so a mesh-backed
+    /// collider immediately follows the visible model instead of keeping
+    /// the stale shape.
+    fn sync_collider_shape(&self) {
+        let Some(parent) = self.parent_opt() else {
+            return;
+        };
+
+        if let Some(mut collider) = parent.get_component::<Collider3D>() {
+            collider.sync_shape_with_renderer();
+        }
     }
 }

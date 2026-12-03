@@ -115,6 +115,10 @@ impl Component for Collider3D {
             }
         }
 
+        if self.renderer_mesh_changed() {
+            self.please_use_mesh();
+        }
+
         self.sync_with_transform_world(world, false);
     }
 
@@ -206,7 +210,7 @@ impl Collider3D {
         let new_shape = (scale.distance(self.last_scale) > f32::EPSILON)
             .then(|| self.build_shape_for_scale_world(world, scale));
 
-        let Some(collider) = self.collider_mut() else {
+        let Some(collider) = world.physics.collider_set.get_mut(self.handle()) else {
             debug_panic!("[Collider] No collider found when trying to sync with world transform");
             return;
         };
@@ -217,6 +221,11 @@ impl Collider3D {
             };
 
             collider.set_shape(shape);
+
+            #[cfg(debug_assertions)]
+            {
+                self.regenerate_debug_collider_mesh = true;
+            }
         }
 
         if force_pose || self.linked_to_body.is_none() {
@@ -267,6 +276,32 @@ impl Collider3D {
         _ = self.try_use_mesh();
     }
 
+    /// Rebuilds the collider shape from the sibling [`MeshRenderer`]'s current
+    /// mesh, but only if this collider is mesh-backed.
+    ///
+    /// Called by [`MeshRenderer`] when its mesh changes, so the collision shape
+    /// keeps matching the visible model. Cuboid colliders are left untouched,
+    /// as are the rigid body and any joints.
+    pub fn sync_shape_with_renderer(&mut self) {
+        if self.phys_handle.is_none() || !matches!(self.shape_kind, ColliderShapeKind::Mesh(_)) {
+            return;
+        }
+
+        self.please_use_mesh();
+    }
+
+    /// Returns true when a sibling [`MeshRenderer`] is showing a different mesh
+    /// than the one this collider's mesh shape was built from.
+    fn renderer_mesh_changed(&self) -> bool {
+        let ColliderShapeKind::Mesh(handle) = &self.shape_kind else {
+            return false;
+        };
+
+        self.parent()
+            .get_component::<MeshRenderer>()
+            .is_some_and(|renderer| renderer.mesh() != *handle)
+    }
+
     pub fn try_use_mesh(&mut self) -> Result<(), ColliderError> {
         let parent = self.parent();
         let world = self.world();
@@ -294,7 +329,7 @@ impl Collider3D {
 
         #[cfg(debug_assertions)]
         {
-            self.debug_collider_mesh = None;
+            self.regenerate_debug_collider_mesh = true;
         }
 
         self.sync_with_transform_world(world, self.linked_to_body.is_none());
