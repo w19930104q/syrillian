@@ -5,6 +5,13 @@ use syrillian::core::reflection::{ReflectSerialize, Value};
 use syrillian::reflect::serializer::JsonSerializer;
 use syrillian_asset::{PrefabAsset, PrefabComponent, PrefabNode};
 
+/// Key under which a node's original [`GameObjectId`] is stored in [`PrefabNode::extras_json`].
+///
+/// Component fields can reference other objects (e.g. breakable joints). Since object ids are
+/// transient and cannot be deserialized directly, the loader uses these saved ids to remap
+/// references onto the freshly spawned objects.
+const OBJECT_ID_EXTRA_KEY: &str = "__syrillian_object_id";
+
 /// Serializes a world object hierarchy into a PrefabAsset.
 ///
 /// Only reflected component fields are persisted. Components without reflection data
@@ -89,18 +96,17 @@ impl SceneSaver {
             }
         }
 
-        // Serialize custom properties if any
-        let extras_json = if !object.properties().is_empty() {
-            let props_value = Value::Object(
-                object
-                    .properties()
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            );
+        // Serialize custom properties if any. The original object id is recorded alongside
+        // them so the loader can remap cross-object component references.
+        let extras_json = {
+            let mut props = object
+                .properties()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            props.insert(OBJECT_ID_EXTRA_KEY.to_string(), Value::BigUInt(id.as_ffi()));
+            let props_value = Value::Object(props);
             Some(JsonSerializer::value_to_string(&props_value))
-        } else {
-            None
         };
 
         // Fill in the actual node data

@@ -117,3 +117,36 @@ impl<T: ReflectDeserialize + Default> ReflectDeserialize for Range<T> {
         }
     }
 }
+
+impl<T: ReflectSerialize, const N: usize> ReflectSerialize for [T; N] {
+    fn serialize(this: &Self) -> Value {
+        Value::Array(this.iter().map(T::serialize).collect())
+    }
+}
+
+impl<T: ReflectDeserialize + Default, const N: usize> ReflectDeserialize for [T; N] {
+    fn apply(target: &mut Self, value: &Value) {
+        let Value::Array(values) = value else {
+            return;
+        };
+        for (slot, stored) in target.iter_mut().zip(values) {
+            T::apply(slot, stored);
+        }
+    }
+}
+
+/// Registers a concrete monomorphized generic type (e.g. `Option<f32>` or `[f32; 2]`).
+///
+/// Generic impls alone do not create an entry in the type registry, and the reflection
+/// pipeline silently skips fields whose type was never registered, so every concrete
+/// combination used inside a reflected struct must be listed here.
+macro_rules! register_concrete {
+    ($ty:ty) => {
+        crate::register_type!(crate::reflect_type_info!(primitive, $ty, default));
+    };
+}
+
+register_concrete!(Option<f32>);
+register_concrete!(Option<u64>);
+register_concrete!([f32; 2]);
+register_concrete!(Option<[f32; 2]>);

@@ -1,9 +1,11 @@
 use crate::RigidBodyComponent;
 use snafu::{Snafu, ensure};
 use std::any::TypeId;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::mem::offset_of;
 use syrillian::Reflect;
+use syrillian::core::component_factory::ComponentFactoryEntry;
 use syrillian::core::reflection::{
     PartialReflect, Reflect, ReflectedField, ReflectedTypeActions, ReflectedTypeInfo, serialize_as,
 };
@@ -230,6 +232,12 @@ impl JointTypeTrait for Spring {
 
 pub struct JointComponent<T: JointTypeTrait> {
     pub connected: Option<GameObjectId>,
+    /// Persisted [`GameObjectId::as_ffi`] value of [`Self::connected`].
+    ///
+    /// `GameObjectId` itself only supports serialization (its deserialize is a no-op because
+    /// ids are transient), so the connection target is stored through this raw id while the
+    /// scene loader remaps it to the freshly spawned object.
+    serialized_connected_id: Option<u64>,
     handle: Option<ImpulseJointHandle>,
     anchor1: Vector,
     anchor2: Vector,
@@ -254,6 +262,21 @@ impl<T: JointTypeTrait> PartialReflect for JointComponent<T> {
         name: T::NAME,
         fields: &[
             ReflectedField {
+                name: "serialized_connected_id",
+                offset: offset_of!(Self, serialized_connected_id),
+                type_id: TypeId::of::<Option<u64>>(),
+            },
+            ReflectedField {
+                name: "anchor1",
+                offset: offset_of!(Self, anchor1),
+                type_id: TypeId::of::<Vector>(),
+            },
+            ReflectedField {
+                name: "anchor2",
+                offset: offset_of!(Self, anchor2),
+                type_id: TypeId::of::<Vector>(),
+            },
+            ReflectedField {
                 name: "broken",
                 offset: offset_of!(Self, broken),
                 type_id: TypeId::of::<bool>(),
@@ -261,12 +284,12 @@ impl<T: JointTypeTrait> PartialReflect for JointComponent<T> {
             ReflectedField {
                 name: "break_force",
                 offset: offset_of!(Self, break_force),
-                type_id: TypeId::of::<Option<bool>>(),
+                type_id: TypeId::of::<Option<f32>>(),
             },
             ReflectedField {
                 name: "break_torque",
                 offset: offset_of!(Self, break_torque),
-                type_id: TypeId::of::<Option<bool>>(),
+                type_id: TypeId::of::<Option<f32>>(),
             },
             ReflectedField {
                 name: "config",
@@ -289,10 +312,44 @@ syrillian::inventory::submit! { SphericalJoint::DATA }
 syrillian::inventory::submit! { RopeJoint::DATA }
 syrillian::inventory::submit! { SpringJoint::DATA }
 
+macro_rules! submit_joint_factory {
+    ($joint:ty, $marker:ty) => {
+        syrillian::inventory::submit! {
+            ComponentFactoryEntry {
+                type_name: <$marker as JointTypeTrait>::NAME,
+                full_path: <$marker as JointTypeTrait>::FULL_NAME,
+                type_id: TypeId::of::<$joint>(),
+                spawn_fn: |obj: &mut GameObjectId| -> *mut u8 {
+                    let cref = obj.add_component::<$joint>();
+                    std::ptr::from_mut(cref.get_mut()).cast::<u8>()
+                },
+                spawn_with_fields_fn: |obj: &mut GameObjectId, value: &syrillian::core::reflection::Value| -> *mut u8 {
+                    let mut component = <$joint>::default();
+                    syrillian::core::reflection::ReflectDeserialize::apply(&mut component, value);
+                    let cref = obj.add_component_with(component);
+                    std::ptr::from_mut(cref.get_mut()).cast::<u8>()
+                },
+                apply_fn: |ptr: *mut u8, value: &syrillian::core::reflection::Value| {
+                    let target = unsafe { &mut *(ptr as *mut $joint) };
+                    syrillian::core::reflection::ReflectDeserialize::apply(target, value);
+                },
+            }
+        }
+    };
+}
+
+submit_joint_factory!(FixedJoint, Fixed);
+submit_joint_factory!(RevoluteJoint, Revolute);
+submit_joint_factory!(PrismaticJoint, Prismatic);
+submit_joint_factory!(SphericalJoint, Spherical);
+submit_joint_factory!(RopeJoint, Rope);
+submit_joint_factory!(SpringJoint, Spring);
+
 impl<T: JointTypeTrait> Default for JointComponent<T> {
     fn default() -> Self {
         Self {
             connected: None,
+            serialized_connected_id: None,
             handle: None,
             anchor1: Vector::ZERO,
             anchor2: Vector::ZERO,
@@ -351,6 +408,7 @@ impl<T: JointTypeTrait> JointComponent<T> {
                 .insert(self_rb, other_rb, joint, true),
         );
         self.connected = Some(body);
+        self.serialized_connected_id = Some(body.as_ffi());
         self.broken = false;
 
         Ok(())
@@ -360,6 +418,7 @@ impl<T: JointTypeTrait> JointComponent<T> {
         if let Some(h) = self.handle.take() {
             world.physics.impulse_joint_set.remove(h, false);
             self.connected = None;
+            self.serialized_connected_id = None;
         }
     }
 
@@ -367,6 +426,36 @@ impl<T: JointTypeTrait> JointComponent<T> {
         if let Some(body) = self.connected {
             self.disconnect(world);
             self.connect_to(body);
+        }
+    }
+
+    /// Rebuilds the physics joint after the component was restored from a saved scene.
+    ///
+    /// Object ids are only valid within a single world session, so the saved connection
+    /// target (`serialized_connected_id`) has to be remapped through `id_remap`, which maps
+    /// the serialized [`GameObjectId::as_ffi`] value to the freshly spawned object.
+    ///
+    /// Joints that were broken when the scene was saved stay broken (no physics handle) but
+    /// keep their connection target so they can be [`repaired`](Self::repair) at runtime.
+    pub fn restore_from_scene(&mut self, id_remap: &HashMap<u64, GameObjectId>) {
+        let Some(serialized_id) = self.serialized_connected_id else {
+            return;
+        };
+        let Some(&target) = id_remap.get(&serialized_id) else {
+            warn!(
+                "{}: saved connection target {serialized_id} was not present in the loaded scene",
+                T::NAME
+            );
+            return;
+        };
+
+        self.connected = Some(target);
+        if self.broken {
+            return;
+        }
+
+        if let Err(error) = self.try_connect_to(target) {
+            warn!("{error}");
         }
     }
 
@@ -455,7 +544,11 @@ impl<T: JointTypeTrait> JointComponent<T> {
 
     pub fn repair(&mut self) {
         if self.broken
-            && let Some(body) = self.connected
+            && let Some(body) = self.connected.or_else(|| {
+                self.serialized_connected_id
+                    .map(GameObjectId::from_ffi)
+                    .filter(|body| body.exists())
+            })
         {
             self.broken = false;
             self.connect_to(body);
@@ -471,7 +564,23 @@ impl<T: JointTypeTrait> JointComponent<T> {
                 .is_some_and(|t| self.torque_magnitude().is_some_and(|f| f > t));
 
         if dominated {
-            self.disconnect(world);
+            if let Some(h) = self.handle.take() {
+                world.physics.impulse_joint_set.remove(h, false);
+            }
+            self.broken = true;
+        }
+    }
+
+    /// Test-only variant of [`Self::check_break`] that feeds explicit force/torque readings,
+    /// so overload behavior is deterministic without steering the physics simulation.
+    #[doc(hidden)]
+    pub fn check_break_directly(&mut self, world: &mut World, force: f32, torque: f32) {
+        let dominated = self.break_force.is_some_and(|t| force > t)
+            || self.break_torque.is_some_and(|t| torque > t);
+        if dominated {
+            if let Some(h) = self.handle.take() {
+                world.physics.impulse_joint_set.remove(h, false);
+            }
             self.broken = true;
         }
     }

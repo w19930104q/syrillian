@@ -17,7 +17,8 @@ use syrillian_asset::{
     SkinnedMesh, StreamingLoadableAsset,
 };
 use syrillian_components::{
-    AnimationComponent, MeshRenderer, SkeletalComponent, SkinnedMeshRenderer,
+    AnimationComponent, FixedJoint, MeshRenderer, PrismaticJoint, RevoluteJoint, RopeJoint,
+    SkeletalComponent, SkinnedMeshRenderer, SphericalJoint, SpringJoint,
 };
 
 #[derive(Debug, Snafu)]
@@ -28,6 +29,9 @@ pub enum Error {
 }
 
 pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Key written by [`crate::SceneSaver`] into node extras to preserve the original object id.
+const OBJECT_ID_EXTRA_KEY: &str = "__syrillian_object_id";
 
 /// Loader utilities for world instantiation from packaged scene definitions.
 pub struct SceneLoader;
@@ -75,6 +79,9 @@ struct PrefabInstantiationContext<'a> {
     texture_handles_by_path: HashMap<String, HTexture2D>,
     material_handles_by_hash: HashMap<u64, HMaterialInstance>,
     animation_clips_by_path: HashMap<String, AnimationClip>,
+    /// Maps the serialized object id (see `OBJECT_ID_EXTRA_KEY`) to the spawned object,
+    /// so cross-object component references (joint connections) can be restored.
+    object_id_remap: HashMap<u64, GameObjectId>,
 }
 
 impl<'a> PrefabInstantiationContext<'a> {
@@ -86,6 +93,7 @@ impl<'a> PrefabInstantiationContext<'a> {
             texture_handles_by_path: HashMap::new(),
             material_handles_by_hash: HashMap::new(),
             animation_clips_by_path: HashMap::new(),
+            object_id_remap: HashMap::new(),
         }
     }
 
@@ -143,8 +151,38 @@ impl<'a> PrefabInstantiationContext<'a> {
             }
         }
 
+        self.restore_joint_connections();
         self.attach_animations(prefab, root);
         root
+    }
+
+    /// Re-creates physics joints from their serialized connection targets.
+    ///
+    /// Runs after every node has been spawned so both rigid bodies involved in a joint
+    /// already exist. Only objects carrying joint components are touched; ordinary objects
+    /// do not gain any extra component or rigid body.
+    fn restore_joint_connections(&mut self) {
+        let object_ids: Vec<GameObjectId> = self.object_id_remap.values().copied().collect();
+        for object_id in object_ids {
+            macro_rules! restore_joint {
+                ($joint:ty) => {{
+                    if let Some(mut joint) = self
+                        .world
+                        .get_object_mut(object_id)
+                        .and_then(|object| object.get_component::<$joint>())
+                    {
+                        joint.restore_from_scene(&self.object_id_remap);
+                    }
+                }};
+            }
+
+            restore_joint!(FixedJoint);
+            restore_joint!(RevoluteJoint);
+            restore_joint!(PrismaticJoint);
+            restore_joint!(SphericalJoint);
+            restore_joint!(RopeJoint);
+            restore_joint!(SpringJoint);
+        }
     }
 
     fn spawn_node(&mut self, prefab: &PrefabAsset, node_index: u32) -> Option<GameObjectId> {
@@ -159,11 +197,21 @@ impl<'a> PrefabInstantiationContext<'a> {
 
         if let Some(extras_json) = node.extras_json.as_deref() {
             match serde_json::from_str::<serde_json::Value>(extras_json) {
-                Ok(serde_json::Value::Object(props)) => object.add_properties(
-                    props
-                        .into_iter()
-                        .map(|(key, value)| (key, json_to_reflection_value(value))),
-                ),
+                Ok(serde_json::Value::Object(props)) => {
+                    if let Some(serialized_id) = props
+                        .get(OBJECT_ID_EXTRA_KEY)
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        self.object_id_remap.insert(serialized_id, object);
+                    }
+
+                    object.add_properties(
+                        props
+                            .into_iter()
+                            .filter(|(key, _)| key != OBJECT_ID_EXTRA_KEY)
+                            .map(|(key, value)| (key, json_to_reflection_value(value))),
+                    );
+                }
                 Ok(_) => {
                     trace!("Ignoring non-object prefab extras for node '{}'", node.name);
                 }
