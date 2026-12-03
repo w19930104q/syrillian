@@ -140,6 +140,12 @@ pub enum AssetStreamingError {
 
     #[snafu(display("The mount of {path} was overwritten while asset was loading"))]
     OverwrittenMount { path: String },
+
+    #[snafu(display("No mounted package matches selector {package:?}"))]
+    PackageNotFound { package: String },
+
+    #[snafu(display("Package {package:?} was unmounted while asset was loading"))]
+    PackageUnmounted { package: String },
 }
 
 pub type Result<T, E = AssetStreamingError> = std::result::Result<T, E>;

@@ -12,6 +12,7 @@ use syrillian_asset::store::H;
 use syrillian_asset::store::streaming::AssetStreamingError;
 use syrillian_asset::store::streaming::asset_store::{hash_relative_path, normalize_asset_path};
 use syrillian_asset::store::streaming::packaged_scene::PackagedScene;
+use syrillian_asset::store::streaming::{PackageMount, PackageScope};
 use syrillian_asset::{
     AnimationClip, AssetStore, HSkinnedMesh, PrefabAsset, PrefabMaterial, PrefabMeshBinding,
     SkinnedMesh, StreamingLoadableAsset,
@@ -35,8 +36,38 @@ pub struct SceneLoader;
 impl SceneLoader {
     /// Loads a prefab from mounted decoding packages and instantiates it in the world.
     pub fn load_prefab_by_path(world: &mut World, prefab_path: &str) -> Result<GameObjectId> {
+        let (scope, logical_path) = world
+            .assets
+            .resolve_asset_path(prefab_path)
+            .map_err(|source| Error::Streaming { source })?;
         let prefab_handle = world
             .assets
+            .load_scoped_by_path::<PrefabAsset>(scope, &logical_path)
+            .context(StreamingErr)?;
+        let Some(prefab) = world
+            .assets
+            .prefabs
+            .try_get(prefab_handle)
+            .map(|item| item.clone())
+        else {
+            return Err(Error::Streaming {
+                source: AssetStreamingError::AssetNotFound { path: logical_path },
+            });
+        };
+        Ok(Self::load_prefab_asset_in_scope(world, &prefab, scope))
+    }
+
+    /// Loads a prefab from one explicitly selected mounted package.
+    ///
+    /// Every path and hash referenced by the prefab is resolved inside the same
+    /// package. This keeps two DLC packages with identical `hero.gltf` paths
+    /// from sharing or overwriting each other's car/wheel assets.
+    pub fn load_prefab_from_package(
+        world: &mut World,
+        package: &PackageMount,
+        prefab_path: &str,
+    ) -> Result<GameObjectId> {
+        let prefab_handle = package
             .load_by_path::<PrefabAsset>(prefab_path)
             .context(StreamingErr)?;
         let Some(prefab) = world
@@ -51,12 +82,24 @@ impl SceneLoader {
                 },
             });
         };
-        Ok(Self::load_prefab_asset(world, &prefab))
+        Ok(Self::load_prefab_asset_in_scope(
+            world,
+            &prefab,
+            PackageScope::Package(package.id()),
+        ))
     }
 
     /// Instantiates a prefab already available in memory or the local asset store.
     pub fn load_prefab_asset(world: &mut World, prefab: &PrefabAsset) -> GameObjectId {
-        let mut context = PrefabInstantiationContext::new(world);
+        Self::load_prefab_asset_in_scope(world, prefab, PackageScope::Legacy)
+    }
+
+    fn load_prefab_asset_in_scope(
+        world: &mut World,
+        prefab: &PrefabAsset,
+        scope: PackageScope,
+    ) -> GameObjectId {
+        let mut context = PrefabInstantiationContext::with_scope(world, scope);
         context.spawn_prefab(prefab)
     }
 
@@ -70,6 +113,7 @@ impl SceneLoader {
 
 struct PrefabInstantiationContext<'a> {
     world: &'a mut World,
+    scope: PackageScope,
     mesh_handles_by_path: HashMap<String, HMesh>,
     skinned_mesh_handles_by_path: HashMap<String, HSkinnedMesh>,
     texture_handles_by_path: HashMap<String, HTexture2D>,
@@ -79,8 +123,13 @@ struct PrefabInstantiationContext<'a> {
 
 impl<'a> PrefabInstantiationContext<'a> {
     fn new(world: &'a mut World) -> Self {
+        Self::with_scope(world, PackageScope::Legacy)
+    }
+
+    fn with_scope(world: &'a mut World, scope: PackageScope) -> Self {
         Self {
             world,
+            scope,
             mesh_handles_by_path: HashMap::new(),
             skinned_mesh_handles_by_path: HashMap::new(),
             texture_handles_by_path: HashMap::new(),
@@ -258,6 +307,7 @@ impl<'a> PrefabInstantiationContext<'a> {
             self.world.assets.as_ref(),
             &mut self.mesh_handles_by_path,
             mesh_asset_path,
+            self.scope,
         )
     }
 
@@ -266,6 +316,7 @@ impl<'a> PrefabInstantiationContext<'a> {
             self.world.assets.as_ref(),
             &mut self.skinned_mesh_handles_by_path,
             mesh_asset_path,
+            self.scope,
         )
     }
 
@@ -274,6 +325,7 @@ impl<'a> PrefabInstantiationContext<'a> {
             self.world.assets.as_ref(),
             &mut self.texture_handles_by_path,
             texture_path,
+            self.scope,
         )
     }
 
@@ -289,7 +341,7 @@ impl<'a> PrefabInstantiationContext<'a> {
         let Ok(prefab_material_handle) = self
             .world
             .assets
-            .load_by_hash::<PrefabMaterial>(material_hash)
+            .load_scoped_by_hash::<PrefabMaterial>(self.scope, material_hash)
         else {
             return HMaterialInstance::FALLBACK;
         };
@@ -321,7 +373,7 @@ impl<'a> PrefabInstantiationContext<'a> {
         let handle = self
             .world
             .assets
-            .load_by_path::<AnimationClip>(&path)
+            .load_scoped_by_path::<AnimationClip>(self.scope, &path)
             .ok()?;
         let clip = self
             .world
@@ -339,13 +391,14 @@ fn resolve_cached_by_path<A: StreamingLoadableAsset>(
     assets: &AssetStore,
     cache: &mut HashMap<String, H<A>>,
     asset_path: &str,
+    scope: PackageScope,
 ) -> Option<H<A>> {
     let path = normalize_asset_path(asset_path);
     if let Some(handle) = cache.get(&path).copied() {
         return Some(handle);
     }
 
-    let handle = assets.load_by_path::<A>(&path).ok()?;
+    let handle = assets.load_scoped_by_path::<A>(scope, &path).ok()?;
     cache.insert(path, handle);
     Some(handle)
 }
