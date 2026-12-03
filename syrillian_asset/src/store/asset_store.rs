@@ -13,6 +13,7 @@ use crate::store::streaming::asset_store::AssetType;
 use crate::store::streaming::decode::StreamingState;
 use crate::store::{AssetKey, Store, StoreType};
 use crossbeam_channel::{Receiver, Sender};
+use std::error::Error;
 use std::sync::Arc;
 use syrillian_shadergen::MaterialCompiler;
 use syrillian_shadergen::function::MaterialExpression;
@@ -122,6 +123,91 @@ impl AssetStore {
         refreshed += self.prefab_materials.refresh_dirty(&self.assets_tx);
         refreshed += self.prefabs.refresh_dirty(&self.assets_tx);
         refreshed
+    }
+
+    /// Reloads a texture from an image file (e.g. after an editor overwrote
+    /// it on disk), keeping the existing handle alive.
+    ///
+    /// The file is read and decoded before the store is touched, so if the
+    /// file is missing or corrupt, an error is returned and every material
+    /// keeps rendering the previous version of the texture.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reload_texture2d_file(
+        &self,
+        handle: HTexture2D,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), Box<dyn Error>> {
+        let bytes = std::fs::read(path)?;
+        self.reload_texture2d(handle, &bytes)
+    }
+
+    /// Reloads a texture from encoded image bytes (e.g. PNG/JPEG), keeping the
+    /// existing handle alive.
+    ///
+    /// The bytes are fully decoded before the store is touched, so if decoding
+    /// fails, an error is returned and every material keeps rendering the
+    /// previous version of the texture.
+    pub fn reload_texture2d(&self, handle: HTexture2D, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
+        let texture = Texture2D::load_image_from_memory(bytes)?;
+        if self.replace_texture2d(handle, texture) {
+            Ok(())
+        } else {
+            Err(format!("Texture handle {handle} does not refer to a live texture").into())
+        }
+    }
+
+    /// Replaces the texture behind an existing handle and schedules every
+    /// material instance that references it for a refresh.
+    ///
+    /// The handle, texture size compatibility and all scenes referencing it
+    /// stay intact: on the next dirty refresh the new texture is uploaded
+    /// first, then only the dependent materials are rebuilt, so unrelated
+    /// materials never fall back to the default texture.
+    ///
+    /// Returns `false` and leaves the store untouched if the handle is not a
+    /// live texture.
+    pub fn replace_texture2d(&self, handle: HTexture2D, texture: Texture2D) -> bool {
+        if !self.textures.set(handle, texture) {
+            return false;
+        }
+
+        self.mark_texture_dependents_dirty(handle);
+        true
+    }
+
+    /// Marks every material instance that (directly or through its material's
+    /// default texture slots) references `handle` as dirty, so the render
+    /// cache rebuilds their bind groups against the new texture.
+    fn mark_texture_dependents_dirty(&self, handle: HTexture2D) {
+        for instance in self.material_instances.items() {
+            let key = *instance.key();
+            let instance = instance.value();
+
+            let uses_texture = instance
+                .textures
+                .values()
+                .flatten()
+                .any(|tex| *tex == handle);
+
+            let uses_default = !uses_texture
+                && self
+                    .materials
+                    .try_get(instance.material)
+                    .is_some_and(|material| {
+                        material.layout().textures.iter().any(|slot| {
+                            slot.default == handle
+                                && instance
+                                    .textures
+                                    .get(&slot.name)
+                                    .and_then(|tex| *tex)
+                                    .is_none()
+                        })
+                    });
+
+            if uses_texture || uses_default {
+                self.material_instances.set_dirty(key);
+            }
+        }
     }
 
     pub fn register_custom_material<M: MaterialExpression>(

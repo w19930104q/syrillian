@@ -2,6 +2,7 @@ use std::sync::Arc;
 use syrillian::math::{Vec2, Vec3, Vec4};
 use syrillian_asset::mesh::static_mesh_data::{RawSkinningVertexBuffers, RawVertexBuffers};
 use syrillian_asset::mesh::{Bones, PartialMesh};
+use syrillian_asset::store::{AssetRefreshMessage, UpdateAssetMessage};
 use syrillian_asset::{
     AssetStore, Font, HMaterial, HMaterialInstance, HMesh, HShader, HTexture2D, MaterialInstance,
     Mesh, Shader, SkinnedMesh, Sound, Texture2D,
@@ -117,6 +118,131 @@ fn test_find_font() {
     let (store, _assets_rx) = AssetStore::new();
     let font = store.fonts.find("Noto Sans");
     assert!(font.is_some());
+}
+
+const RED_2X2_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0,
+    0, 0, 114, 182, 13, 36, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 132,
+    25, 96, 12, 0, 71, 202, 7, 249, 103, 89, 110, 183, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+    130,
+];
+
+const BLUE_1X1_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
+    0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 96, 96, 248, 255, 31, 0, 3,
+    2, 1, 255, 230, 119, 11, 174, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
+fn drain_refresh_channel(
+    store: &AssetStore,
+    assets_rx: &crossbeam_channel::Receiver<AssetRefreshMessage>,
+) {
+    store.refresh_dirty();
+    while assets_rx.try_recv().is_ok() {}
+}
+
+#[test]
+fn test_texture_reload_updates_in_place_and_marks_dependents() {
+    let (store, assets_rx) = AssetStore::new();
+
+    let texture = Texture2D::load_image_from_memory(RED_2X2_PNG).unwrap();
+    let handle = store.textures.add(texture);
+
+    let dependent = MaterialInstance::builder()
+        .name("Uses The Texture")
+        .diffuse_texture(handle)
+        .build();
+    let dependent = store.material_instances.add(dependent);
+
+    let unrelated = MaterialInstance::builder().name("Unrelated").build();
+    let unrelated = store.material_instances.add(unrelated);
+
+    drain_refresh_channel(&store, &assets_rx);
+
+    store.reload_texture2d(handle, BLUE_1X1_PNG).unwrap();
+
+    // the handle stays valid and now serves the new image, even at a new size
+    let texture = store.textures.try_get(handle).unwrap();
+    assert_eq!(texture.width, 1);
+    assert_eq!(texture.height, 1);
+    drop(texture);
+
+    store.refresh_dirty();
+
+    let mut texture_updates = 0;
+    let mut material_updates = Vec::new();
+    while let Ok(msg) = assets_rx.try_recv() {
+        if let AssetRefreshMessage::Updated(key, msg) = msg {
+            match *msg {
+                UpdateAssetMessage::UpdateTexture2D(texture) => {
+                    assert_eq!(key, handle.into());
+                    assert_eq!(texture.width, 1);
+                    texture_updates += 1;
+                }
+                UpdateAssetMessage::UpdateMaterialInstance(_) => material_updates.push(key),
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(texture_updates, 1);
+    assert!(material_updates.contains(&dependent.into()));
+    assert!(!material_updates.contains(&unrelated.into()));
+}
+
+#[test]
+fn test_texture_reload_failure_keeps_previous_version() {
+    let (store, assets_rx) = AssetStore::new();
+
+    let handle = store
+        .textures
+        .add(Texture2D::load_image_from_memory(RED_2X2_PNG).unwrap());
+
+    drain_refresh_channel(&store, &assets_rx);
+
+    let result = store.reload_texture2d(handle, b"this is not an image");
+    assert!(result.is_err());
+
+    // the previous texture is still served under the same handle
+    let texture = store.textures.try_get(handle).unwrap();
+    assert_eq!(texture.width, 2);
+    assert_eq!(texture.height, 2);
+    drop(texture);
+
+    // the failed reload did not schedule any texture update
+    store.refresh_dirty();
+    let mut texture_updates = 0;
+    while let Ok(msg) = assets_rx.try_recv() {
+        if let AssetRefreshMessage::Updated(_, msg) = msg
+            && matches!(*msg, UpdateAssetMessage::UpdateTexture2D(_))
+        {
+            texture_updates += 1;
+        }
+    }
+    assert_eq!(texture_updates, 0);
+}
+
+#[test]
+fn test_texture_replace_unknown_handle_leaves_store_untouched() {
+    let (store, assets_rx) = AssetStore::new();
+
+    drain_refresh_channel(&store, &assets_rx);
+
+    let texture = Texture2D::load_image_from_memory(BLUE_1X1_PNG).unwrap();
+    let unknown = HTexture2D::new(u32::MAX);
+    assert!(!store.replace_texture2d(unknown, texture));
+    assert!(store.textures.try_get(unknown).is_none());
+
+    store.refresh_dirty();
+    let mut texture_updates = 0;
+    while let Ok(msg) = assets_rx.try_recv() {
+        if let AssetRefreshMessage::Updated(_, msg) = msg
+            && matches!(*msg, UpdateAssetMessage::UpdateTexture2D(_))
+        {
+            texture_updates += 1;
+        }
+    }
+    assert_eq!(texture_updates, 0);
 }
 
 #[test]

@@ -194,6 +194,33 @@ impl<T: StoreType> Store<T> {
         id
     }
 
+    /// Replaces the asset behind an existing handle, keeping the handle (and
+    /// therefore every scene and asset referencing it) valid.
+    ///
+    /// The store entry is swapped atomically and marked dirty, so the previous
+    /// version stays active until the next dirty refresh uploads the new one.
+    ///
+    /// Returns `false` and leaves the store untouched if the handle is not
+    /// present in this store.
+    pub fn set<T2: Into<T>>(&self, h: H<T>, elem: T2) -> bool {
+        let key = h.into();
+        if !self.data.contains_key(&key) {
+            warn!(
+                "[{} Store] Invalid Reference: h={} not found",
+                T::NAME,
+                T::ident_fmt(h)
+            );
+            return false;
+        }
+
+        self.data.insert(key, elem.into());
+        self.set_dirty(key);
+
+        trace!("[{} Store] Replaced element: {}", T::NAME, T::ident_fmt(h));
+
+        true
+    }
+
     pub fn try_get(&self, h: H<T>) -> Option<Ref<'_, T>> {
         self.data
             .get(&h.into())
