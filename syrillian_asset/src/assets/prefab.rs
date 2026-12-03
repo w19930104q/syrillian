@@ -29,6 +29,8 @@ pub struct PrefabComponent {
 #[derive(Debug, Clone, Default)]
 pub struct PrefabNode {
     pub name: String,
+    /// Source glTF node index. Legacy prefabs do not contain this identity.
+    pub source_node_index: Option<u32>,
     pub local_position: Vec3,
     pub local_rotation: Quat,
     pub local_scale: Vec3,
@@ -174,6 +176,9 @@ impl ParseDecode<PrefabNode> for JsonValue {
             name: object
                 .required_field("name")?
                 .expect_parse("prefab node name")?,
+            source_node_index: object
+                .optional_field("source_node_index")
+                .expect_parse("prefab source node index")?,
             local_position: object
                 .required_field("local_position")?
                 .expect_parse("prefab local_position")?,

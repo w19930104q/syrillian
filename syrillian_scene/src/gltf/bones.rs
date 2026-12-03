@@ -32,6 +32,7 @@ impl GltfScene {
             let name = joint_node.name().unwrap_or("<unnamed>").to_string();
             let my_index = bones.names.len();
             bones.names.push(name.clone());
+            bones.source_node_indices.push(joint_node.index() as u32);
             bones.index_of.insert(name.clone(), my_index);
             joint_map.insert(joint_idx, my_index);
 

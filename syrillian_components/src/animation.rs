@@ -9,10 +9,15 @@ use syrillian::assets::AnimationClip;
 use syrillian::components::Component;
 use syrillian::core::GameObjectId;
 use syrillian::math::{Quat, Vec3};
+use syrillian::reflect::Value;
 use syrillian::tracing::warn;
 
 const DEFAULT_CROSSFADE_DURATION: f32 = 0.2;
 const LAYER_REMOVE_EPSILON: f32 = 1e-3;
+
+impl AnimationComponent {
+    pub const SOURCE_NODE_INDEX_PROPERTY: &'static str = "__syrillian_source_node_index";
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct ClipIndex {
@@ -131,6 +136,9 @@ pub struct AnimationComponent {
     // Active layered playback stack
     #[dont_reflect]
     layers: Vec<ActiveLayer>,
+
+    #[dont_reflect]
+    node_identity_map: HashMap<u32, GameObjectId>,
 
     bindings: Vec<Vec<ChannelBinding>>,
 }
@@ -252,25 +260,45 @@ impl AnimationComponent {
         self.layers.clear();
     }
 
+    pub fn set_node_identity_map(&mut self, node_identity_map: HashMap<u32, GameObjectId>) {
+        self.node_identity_map = node_identity_map;
+        self.resolve_bindings();
+    }
+
+    fn source_node_index(go: GameObjectId) -> Option<u32> {
+        match go.property(Self::SOURCE_NODE_INDEX_PROPERTY)? {
+            Value::UInt(value) => Some(*value),
+            Value::BigUInt(value) => Some(*value as u32),
+            _ => None,
+        }
+    }
+
     pub fn resolve_bindings(&mut self) {
         self.bindings.clear();
         self.bindings.reserve(self.clips.len());
 
-        let mut map_nodes = HashMap::<String, Vec<GameObjectId>>::new();
-        collect_subtree_by_name(self.parent(), &mut map_nodes);
+        let mut named_nodes = HashMap::<String, Vec<GameObjectId>>::new();
+        let mut nodes_by_identity = HashMap::<u32, GameObjectId>::new();
+        collect_subtree_targets(
+            self.parent(),
+            &mut named_nodes,
+            &mut nodes_by_identity,
+        );
 
-        let mut bone_map = HashMap::<String, Vec<(GameObjectId, usize)>>::new();
+        let mut named_bones = HashMap::<String, Vec<(GameObjectId, usize)>>::new();
+        let mut bones_by_identity = HashMap::<u32, (GameObjectId, usize)>::new();
         let mut stack = vec![self.parent()];
         while let Some(go) = stack.pop() {
             if let Some(skel) = go.get_component::<SkeletalComponent>() {
-                for (i, name) in skel.bones().names.iter().enumerate() {
-                    match bone_map.get_mut(name) {
-                        None => {
-                            bone_map.insert(name.clone(), vec![(go, i)]);
-                        }
-                        Some(map) => {
-                            map.push((go, i));
-                        }
+                let bones = skel.bones();
+                for (i, name) in bones.names.iter().enumerate() {
+                    named_bones
+                        .entry(name.clone())
+                        .or_default()
+                        .push((go, i));
+
+                    if let Some(source_node_index) = bones.source_node_indices.get(i).copied() {
+                        bones_by_identity.insert(source_node_index, (go, i));
                     }
                 }
             }
@@ -284,8 +312,9 @@ impl AnimationComponent {
             for (ch_index, ch) in clip.channels.iter().enumerate() {
                 let mut resolved = false;
 
-                if let Some(bones) = bone_map.get(&ch.target_name) {
-                    for (skel_go, i) in bones.iter().copied() {
+                if let Some(source_node_index) = ch.source_node_index {
+                    if let Some((skel_go, i)) = bones_by_identity.get(&source_node_index).copied()
+                    {
                         binds.push(ChannelBinding {
                             ch_index,
                             target: Binding::Bone {
@@ -293,25 +322,63 @@ impl AnimationComponent {
                                 idx: i,
                             },
                         });
+                        resolved = true;
                     }
-                    resolved = true;
-                }
 
-                if let Some(nodes) = map_nodes.get(&ch.target_name) {
-                    for &go in nodes {
+                    if let Some(go) = self
+                        .node_identity_map
+                        .get(&source_node_index)
+                        .copied()
+                        .or_else(|| nodes_by_identity.get(&source_node_index).copied())
+                    {
                         binds.push(ChannelBinding {
                             ch_index,
                             target: Binding::Transform(go),
                         });
+                        resolved = true;
                     }
-                    resolved = true;
+
+                }
+
+                if !resolved && ch.source_node_index.is_none() {
+                    if let Some(bones) = named_bones.get(&ch.target_name) {
+                        for (skel_go, i) in bones.iter().copied() {
+                            binds.push(ChannelBinding {
+                                ch_index,
+                                target: Binding::Bone {
+                                    skel: skel_go,
+                                    idx: i,
+                                },
+                            });
+                        }
+                        resolved = true;
+                    }
+
+                    if let Some(nodes) = named_nodes.get(&ch.target_name) {
+                        for &go in nodes {
+                            binds.push(ChannelBinding {
+                                ch_index,
+                                target: Binding::Transform(go),
+                            });
+                        }
+                        resolved = true;
+                    }
+
+                    if !resolved {
+                        warn!(
+                            "No valid animation binding found for channel {}",
+                            ch.target_name
+                        );
+                    }
                 }
 
                 if !resolved {
-                    warn!(
-                        "No valid animation binding found for channel {}",
-                        ch.target_name
-                    );
+                    if let Some(source_node_index) = ch.source_node_index {
+                        warn!(
+                            "No valid animation binding found for channel {} (source node {})",
+                            ch.target_name, source_node_index
+                        );
+                    }
                 }
             }
             self.bindings.push(binds);
@@ -612,9 +679,181 @@ impl AnimationComponent {
     }
 }
 
-fn collect_subtree_by_name(root: GameObjectId, out: &mut HashMap<String, Vec<GameObjectId>>) {
-    out.entry(root.name.clone()).or_default().push(root);
+fn collect_subtree_targets(
+    root: GameObjectId,
+    named: &mut HashMap<String, Vec<GameObjectId>>,
+    by_identity: &mut HashMap<u32, GameObjectId>,
+) {
+    named.entry(root.name.clone()).or_default().push(root);
+    if let Some(source_node_index) = AnimationComponent::source_node_index(root) {
+        by_identity.insert(source_node_index, root);
+    }
     for child in root.children().iter().copied() {
-        collect_subtree_by_name(child, out);
+        collect_subtree_targets(child, named, by_identity);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syrillian::assets::{AnimationChannel, AnimationClip, TransformKeys};
+
+    fn translation_clip(
+        name: &str,
+        target_name: &str,
+        source_node_index: Option<u32>,
+    ) -> AnimationClip {
+        AnimationClip {
+            name: name.to_string(),
+            duration: 1.0,
+            channels: vec![AnimationChannel {
+                target_name: target_name.to_string(),
+                source_node_index,
+                keys: TransformKeys::keyed_translation(&[0.0], &[[1.0, 2.0, 3.0]]),
+            }],
+        }
+    }
+
+    #[test]
+    fn source_node_identity_binds_only_matching_duplicate_node() {
+        let (mut world, ..) = World::fresh();
+        let mut root = world.new_object("root");
+        let mut front = world.new_object("轮子");
+        let mut rear = world.new_object("轮子");
+        front.add_property(
+            AnimationComponent::SOURCE_NODE_INDEX_PROPERTY,
+            Value::BigUInt(10),
+        );
+        rear.add_property(
+            AnimationComponent::SOURCE_NODE_INDEX_PROPERTY,
+            Value::BigUInt(11),
+        );
+        root.add_child(front);
+        root.add_child(rear);
+
+        let mut animation = root.add_component::<AnimationComponent>();
+        animation.set_clips(vec![translation_clip("front", "轮子", Some(10))]);
+        animation.play_index(0, true, 0.0, 1.0);
+        animation.update(world.as_mut());
+
+        assert_eq!(front.transform.local_position(), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(rear.transform.local_position(), Vec3::ZERO);
+    }
+
+    #[test]
+    fn legacy_named_clip_keeps_broadcast_binding() {
+        let (mut world, ..) = World::fresh();
+        let mut root = world.new_object("root");
+        let first = world.new_object("轮子");
+        let second = world.new_object("轮子");
+        root.add_child(first);
+        root.add_child(second);
+
+        let mut animation = root.add_component::<AnimationComponent>();
+        animation.set_clips(vec![translation_clip("legacy", "轮子", None)]);
+        animation.play_index(0, true, 0.0, 1.0);
+        animation.update(world.as_mut());
+
+        let expected = Vec3::new(1.0, 2.0, 3.0);
+        assert_eq!(first.transform.local_position(), expected);
+        assert_eq!(second.transform.local_position(), expected);
+    }
+
+    #[test]
+    fn source_identity_does_not_fall_back_to_duplicate_names() {
+        let (mut world, ..) = World::fresh();
+        let mut root = world.new_object("root");
+        let mut front = world.new_object("轮子");
+        let mut rear = world.new_object("轮子");
+        front.add_property(
+            AnimationComponent::SOURCE_NODE_INDEX_PROPERTY,
+            Value::BigUInt(10),
+        );
+        rear.add_property(
+            AnimationComponent::SOURCE_NODE_INDEX_PROPERTY,
+            Value::BigUInt(11),
+        );
+        root.add_child(front);
+        root.add_child(rear);
+
+        let mut animation = root.add_component::<AnimationComponent>();
+        animation.set_clips(vec![translation_clip("missing", "轮子", Some(99))]);
+        animation.play_index(0, true, 0.0, 1.0);
+        animation.update(world.as_mut());
+
+        assert_eq!(front.transform.local_position(), Vec3::ZERO);
+        assert_eq!(rear.transform.local_position(), Vec3::ZERO);
+    }
+
+    #[test]
+    fn source_node_identity_binds_only_matching_bone_in_duplicate_skeletons() {
+        use syrillian::assets::mesh::static_mesh_data::{
+            RawSkinningVertexBuffers, RawVertexBuffers,
+        };
+        use syrillian::assets::{Bones, SkinnedMesh};
+        use syrillian::math::Mat4;
+
+        fn duplicate_bones(source_node_index: u32) -> Bones {
+            Bones {
+                names: vec!["轮子".to_string()],
+                source_node_indices: vec![source_node_index],
+                parents: vec![None],
+                children: vec![vec![]],
+                roots: vec![0],
+                inverse_bind: vec![Mat4::IDENTITY],
+                bind_global: vec![Mat4::IDENTITY],
+                bind_local: vec![Mat4::IDENTITY],
+                ..Default::default()
+            }
+        }
+
+        let (mut world, ..) = World::fresh();
+        let mut root = world.new_object("vehicle");
+        let mut front_skeleton = world.new_object("front_skeleton");
+        let mut rear_skeleton = world.new_object("rear_skeleton");
+
+        let data = std::sync::Arc::new(RawVertexBuffers::from_positions(
+            vec![Vec3::ZERO, Vec3::ZERO, Vec3::ZERO],
+            None,
+        ));
+        let skinning_data = std::sync::Arc::new(RawSkinningVertexBuffers::default());
+        let front_mesh = SkinnedMesh::builder()
+            .data(data.clone())
+            .skinning_data(skinning_data.clone())
+            .bones(duplicate_bones(10))
+            .build();
+        let rear_mesh = SkinnedMesh::builder()
+            .data(data)
+            .skinning_data(skinning_data)
+            .bones(duplicate_bones(11))
+            .build();
+
+        let front_handle = world.assets.skinned_meshes.add(front_mesh);
+        let rear_handle = world.assets.skinned_meshes.add(rear_mesh);
+        front_skeleton
+            .add_component::<crate::SkinnedMeshRenderer>()
+            .change_mesh(front_handle, None);
+        let mut front_skel = front_skeleton.add_component::<SkeletalComponent>();
+        rear_skeleton
+            .add_component::<crate::SkinnedMeshRenderer>()
+            .change_mesh(rear_handle, None);
+        let mut rear_skel = rear_skeleton.add_component::<SkeletalComponent>();
+
+        root.add_child(front_skeleton);
+        root.add_child(rear_skeleton);
+
+        let mut animation = root.add_component::<AnimationComponent>();
+        animation.set_clips(vec![translation_clip("front_wheel", "轮子", Some(10))]);
+        animation.play_index(0, true, 0.0, 1.0);
+        animation.update(world.as_mut());
+
+        assert!(front_skel.update_palette());
+        assert!(!rear_skel.update_palette());
+        assert_ne!(front_skel.palette()[0], Mat4::IDENTITY);
+        assert_eq!(
+            front_skel.palette()[0].to_scale_rotation_translation().2,
+            Vec3::new(1.0, 2.0, 3.0)
+        );
+        assert_eq!(rear_skel.palette()[0], Mat4::IDENTITY);
     }
 }

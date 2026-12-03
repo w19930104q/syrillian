@@ -49,6 +49,7 @@ pub fn build_prefab_node(
 
     nodes.push(PrefabNode {
         name,
+        source_node_index: Some(node.index() as u32),
         local_position: Vec3::from(position),
         local_rotation: Quat::from_array(rotation),
         local_scale: Vec3::from(scale),

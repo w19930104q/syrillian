@@ -36,14 +36,14 @@ impl GltfScene {
         &self,
         anim: gltf::Animation,
     ) -> (Vec<AnimationChannel>, f32) {
-        let mut channels: HashMap<String, AnimationChannel> = HashMap::new();
+        let mut channels: HashMap<Option<u32>, AnimationChannel> = HashMap::new();
         let mut max_time = 0.0f32;
 
         for ch in anim.channels() {
             if let Some((channel, duration)) = self.read_channel(ch) {
-                match channels.get_mut(&channel.target_name) {
+                match channels.get_mut(&channel.source_node_index) {
                     None => {
-                        channels.insert(channel.target_name.clone(), channel);
+                        channels.insert(channel.source_node_index, channel);
                     }
                     Some(existing_channel) => existing_channel.extend(&channel),
                 };
@@ -66,6 +66,7 @@ impl GltfScene {
             .name()
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("node{}", node.index()));
+        let source_node_index = Some(node.index() as u32);
 
         let reader = channel.reader(|b| Some(&self.buffers[b.index()].0));
         let times: Vec<f32> = reader.read_inputs()?.collect();
@@ -73,7 +74,14 @@ impl GltfScene {
         let outputs = reader.read_outputs()?;
         let keys = build_transform_keys(outputs, &times)?;
 
-        Some((AnimationChannel { target_name, keys }, duration))
+        Some((
+            AnimationChannel {
+                target_name,
+                source_node_index,
+                keys,
+            },
+            duration,
+        ))
     }
 }
 

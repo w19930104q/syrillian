@@ -27,6 +27,9 @@ pub struct AnimationClip {
 #[derive(Debug, Clone, Default)]
 pub struct AnimationChannel {
     pub target_name: String,
+    /// glTF node index represented by this channel. [`None`] identifies legacy clips
+    /// that only persist the target node's name.
+    pub source_node_index: Option<u32>,
     pub keys: TransformKeys,
 }
 
@@ -335,6 +338,9 @@ impl AnimationChannel {
         let target_name = channel
             .required_field("target_name")?
             .expect_parse("animation target_name")?;
+        let source_node_index = channel
+            .optional_field("source_node_index")
+            .expect_parse("animation source_node_index")?;
         let keys = channel
             .required_field("keys")?
             .expect_object("animation channel keys")?;
@@ -402,6 +408,7 @@ impl AnimationChannel {
 
         Ok(AnimationChannel {
             target_name,
+            source_node_index,
             keys: TransformKeys {
                 t_times,
                 t_values,

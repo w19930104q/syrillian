@@ -65,6 +65,10 @@ impl ReflectSerialize for Bones {
                 ReflectSerialize::serialize(&this.names),
             ),
             (
+                "source_node_indices".to_string(),
+                ReflectSerialize::serialize(&this.source_node_indices),
+            ),
+            (
                 "parents".to_string(),
                 ReflectSerialize::serialize(&this.parents),
             ),
@@ -265,13 +269,18 @@ impl ReflectSerialize for TransformKeys {
 
 impl ReflectSerialize for AnimationChannel {
     fn serialize(this: &Self) -> Value {
-        Value::Object(BTreeMap::from([
+        let mut fields = BTreeMap::from([
             (
                 "target_name".to_string(),
                 Value::String(this.target_name.clone()),
             ),
             ("keys".to_string(), ReflectSerialize::serialize(&this.keys)),
-        ]))
+        ]);
+        fields.insert(
+            "source_node_index".to_string(),
+            ReflectSerialize::serialize(&this.source_node_index),
+        );
+        Value::Object(fields)
     }
 }
 
@@ -307,6 +316,10 @@ impl ReflectSerialize for PrefabNode {
     fn serialize(this: &Self) -> Value {
         let mut map = BTreeMap::from([
             ("name".to_string(), Value::String(this.name.clone())),
+            (
+                "source_node_index".to_string(),
+                ReflectSerialize::serialize(&this.source_node_index),
+            ),
             (
                 "local_position".to_string(),
                 ReflectSerialize::serialize(&this.local_position),

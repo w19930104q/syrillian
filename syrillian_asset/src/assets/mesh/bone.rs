@@ -26,6 +26,8 @@ ensure_aligned!(Bone { transform }, align <= 16 * 4 => size);
 pub struct Bones {
     /// Index-aligned bone names.
     pub names: Vec<String>,
+    /// Index-aligned source glTF node indices. Empty for legacy meshes.
+    pub source_node_indices: Vec<u32>,
     /// Parent bone index; None for roots.
     pub parents: Vec<Option<usize>>,
     pub children: Vec<Vec<usize>>,

@@ -372,6 +372,10 @@ impl ParseDecodeWithBlobs<Bones> for Value {
         let names = bones
             .required_field("names")?
             .expect_parse("mesh bone names")?;
+        let source_node_indices = match bones.optional_field("source_node_indices") {
+            Some(value) => value.expect_parse("mesh bone source node indices")?,
+            None => Vec::new(),
+        };
         let parents = bones
             .required_field("parents")?
             .expect_parse("mesh bone parents")?;
@@ -399,6 +403,7 @@ impl ParseDecodeWithBlobs<Bones> for Value {
 
         Ok(Bones {
             names,
+            source_node_indices,
             parents,
             children,
             roots,

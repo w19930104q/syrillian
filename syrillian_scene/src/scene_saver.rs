@@ -106,6 +106,7 @@ impl SceneSaver {
         // Fill in the actual node data
         nodes[node_index as usize] = PrefabNode {
             name: object.name.clone(),
+            source_node_index: None,
             local_position: *pos,
             local_rotation: *rot,
             local_scale: *scale,

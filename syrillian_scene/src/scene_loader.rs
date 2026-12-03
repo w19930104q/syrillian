@@ -75,6 +75,7 @@ struct PrefabInstantiationContext<'a> {
     texture_handles_by_path: HashMap<String, HTexture2D>,
     material_handles_by_hash: HashMap<u64, HMaterialInstance>,
     animation_clips_by_path: HashMap<String, AnimationClip>,
+    node_identity_by_index: HashMap<u32, GameObjectId>,
 }
 
 impl<'a> PrefabInstantiationContext<'a> {
@@ -86,6 +87,7 @@ impl<'a> PrefabInstantiationContext<'a> {
             texture_handles_by_path: HashMap::new(),
             material_handles_by_hash: HashMap::new(),
             animation_clips_by_path: HashMap::new(),
+            node_identity_by_index: HashMap::new(),
         }
     }
 
@@ -137,6 +139,7 @@ impl<'a> PrefabInstantiationContext<'a> {
 
     fn spawn_prefab(&mut self, prefab: &PrefabAsset) -> GameObjectId {
         let mut root = self.world.new_object("Instantiated Prefab");
+        self.node_identity_by_index.clear();
         for node_index in &prefab.root_nodes {
             if let Some(child) = self.spawn_node(prefab, *node_index) {
                 root.add_child(child);
@@ -150,6 +153,10 @@ impl<'a> PrefabInstantiationContext<'a> {
     fn spawn_node(&mut self, prefab: &PrefabAsset, node_index: u32) -> Option<GameObjectId> {
         let node = prefab.nodes.get(node_index as usize)?.clone();
         let mut object = self.world.new_object(node.name.clone());
+        if let Some(source_node_index) = node.source_node_index {
+            self.node_identity_by_index
+                .insert(source_node_index, object.id);
+        }
 
         object.transform.set_local_position_vec(node.local_position);
         object.transform.set_local_rotation(node.local_rotation);
@@ -248,6 +255,7 @@ impl<'a> PrefabInstantiationContext<'a> {
         if !clips.is_empty() {
             let autoplay_indices = select_default_autoplay_indices(&clips);
             let mut animation = root.add_component::<AnimationComponent>();
+            animation.set_node_identity_map(std::mem::take(&mut self.node_identity_by_index));
             animation.set_clips(clips);
             animation.play_indices(&autoplay_indices, true, 1.0, 1.0);
         }
